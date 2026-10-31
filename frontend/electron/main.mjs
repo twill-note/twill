@@ -95,6 +95,7 @@ let backendShutdownUrl = null
 const backendShutdownToken = randomBytes(32).toString('hex')
 let backendStopPromise = null
 let quitting = false
+let quitPreparing = false
 let shutdownComplete = false
 let restartRequested = false
 let restartPreparing = false
@@ -499,7 +500,7 @@ function saveWindowBounds(window) {
 
 function installNavigationPolicy(window) {
   window.on('close', (event) => {
-    if (!quitting && BrowserWindow.getAllWindows().length === 1) {
+    if (!shutdownComplete && (window === mainWindow || BrowserWindow.getAllWindows().length === 1)) {
       event.preventDefault()
       app.quit()
     }
@@ -1649,18 +1650,37 @@ app.on('window-all-closed', () => {
 app.on('before-quit', (event) => {
   if (shutdownComplete) return
   event.preventDefault()
-  if (quitting) return
-  quitting = true
+  if (quitPreparing) return
+  quitPreparing = true
   void (async () => {
-    if (backendReady && !restartRequested) await saveOpenEditors()
+    const parent = mainWindow ?? BrowserWindow.getAllWindows().find(win => !win.isDestroyed())
+    if (!smokeTest && !restartRequested && parent && !parent.isDestroyed()) {
+      const english = readLocalStorageSnapshot(localStorageSnapshotPath())['app-lang'] === 'en'
+      const { response } = await dialog.showMessageBox(parent, {
+        type: 'question',
+        title: english ? 'Quit Twill' : 'Twill 종료',
+        message: english ? 'Quit Twill?' : 'Twill을 종료하시겠습니까?',
+        detail: english ? 'Your documents will be saved before quitting. Running AI tasks will stop.' : '편집 중인 문서를 저장한 뒤 종료합니다. 실행 중인 AI 작업은 중단됩니다.',
+        buttons: english ? ['Cancel', 'Quit'] : ['취소', '종료'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      })
+      if (response !== 1) return false
+    }
+    quitting = true
+    if ((backendReady || !options.manageBackend) && !restartRequested) await saveOpenEditors()
     await stopBackend()
-  })().then(() => {
+    return true
+  })().then((confirmed) => {
+    if (!confirmed) { quitPreparing = false; return }
     shutdownComplete = true
     if (restartRequested) {
       app.relaunch({ args: desktopRelaunchArgs(process.argv) })
     }
     app.quit()
   }).catch((error) => {
+    quitPreparing = false
     quitting = false
     restartRequested = false
     dialog.showErrorBox('Twill 종료 실패', `앱을 종료하지 못했습니다.\n${error.message}`)

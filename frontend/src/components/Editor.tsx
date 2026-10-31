@@ -1,5 +1,6 @@
 import DocumentFind from './DocumentFind'
 import { useImageClipboard } from '../imageClipboard'
+import { createDocumentAssets, normalizeDocumentAssets } from '../documentAssets'
 import { useShallow } from 'zustand/react/shallow'
 import { DOCUMENT_DELETED, DOCUMENT_RELOCATED, documentIsWithin, remapDocumentPath, registerDocumentSave, type DocumentRelocation } from '../documentPaths'
 import { registerRestartGuard } from '../restartGuards'
@@ -779,9 +780,13 @@ function NoteEditor({
   const fmRef = useRef(fm)
   fmRef.current = fm
 
+  const [assets] = useState(() => createDocumentAssets(api.uploadAsset, error => {
+    void dialog.alert('파일 업로드 실패: ' + (error as Error).message)
+  }))
   const editor = useCreateBlockNote({
     schema,
-    uploadFile: api.uploadAsset,
+    uploadFile: assets.uploadFile,
+    pasteHandler: assets.pasteHandler,
     // 블록을 다른 블록의 좌·우 가장자리로 드래그하면 컬럼 리스트가 생성되도록 커스텀 drop cursor 를 활성화.
     dropCursor: multiColumnDropCursor,
     // xl-multi-column 의 slash 아이템은 editor.dictionary.multi_column 을 참조하므로 병합 필수.
@@ -814,7 +819,7 @@ function NoteEditor({
       const snapshot = await restoreBlocks(content.body)
       const blocks = snapshot ?? fromMarkdownBlocks(await editor.tryParseMarkdownToBlocks(markdownWithoutSnapshot(content.body)))
       if (cancelled) return
-      editor.replaceBlocks(editor.document, blocks as Parameters<typeof editor.replaceBlocks>[1])
+      editor.replaceBlocks(editor.document, normalizeDocumentAssets(blocks) as Parameters<typeof editor.replaceBlocks>[1])
       loadedRef.current = true
       // 블록 교체가 DOM 에 반영된 다음에 복원해야 긴 노트도 브라우저가 위치를 잘라내지 않는다.
       requestAnimationFrame(() => {
@@ -838,7 +843,7 @@ function NoteEditor({
         }
         setSaveStatus('saving')
         try {
-          const blocks = editor.document
+          const blocks = await assets.prepareForSave(editor)
           const markdown = await editor.blocksToMarkdownLossy(toMarkdownBlocks(blocks))
           const body = isExternal ? markdown : await preserveBlocks(markdown, blocks)
           const savingPath = pathRef.current
@@ -868,7 +873,7 @@ function NoteEditor({
       saveChainRef.current = operation.then(() => {}, () => {})
       return operation
     },
-    [editor, isExternal, setSaveStatus, refreshTags, refreshTree, loadLinks],
+    [assets, editor, isExternal, setSaveStatus, refreshTags, refreshTree, loadLinks],
   )
 
   useEffect(() => registerDocumentSave(() => pathRef.current, () => save()), [save])

@@ -9,6 +9,8 @@ import { isDarkTheme, useThemeStore } from '../theme'
 import type { FileContent } from '../types'
 import { fromMarkdownBlocks, ImageAnnotateButton, schema, toMarkdownBlocks } from './Editor'
 import { getBlockNoteDictionary } from '../blockNoteDictionary'
+import { createDocumentAssets, normalizeDocumentAssets } from '../documentAssets'
+import { dialog } from '../dialog'
 
 /**
  * 노트 "본문만" 편집하는 경량 BlockNote 에디터 — 태스크 카드 팝업의 설명 영역 등에 임베드.
@@ -38,9 +40,13 @@ export default function NoteBodyEditor({
   const wrapperRef = useRef<HTMLDivElement>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
+  const [assets] = useState(() => createDocumentAssets(api.uploadAsset, error => {
+    void dialog.alert('파일 업로드 실패: ' + (error as Error).message)
+  }))
   const editor = useCreateBlockNote({
     schema,
-    uploadFile: api.uploadAsset,
+    uploadFile: assets.uploadFile,
+    pasteHandler: assets.pasteHandler,
     dictionary: getBlockNoteDictionary(),
   })
 
@@ -50,7 +56,7 @@ export default function NoteBodyEditor({
       const snapshot = await restoreBlocks(content.body)
       const blocks = snapshot ?? fromMarkdownBlocks(await editor.tryParseMarkdownToBlocks(markdownWithoutSnapshot(content.body)))
       if (cancelled) return
-      editor.replaceBlocks(editor.document, blocks as Parameters<typeof editor.replaceBlocks>[1])
+      editor.replaceBlocks(editor.document, normalizeDocumentAssets(blocks) as Parameters<typeof editor.replaceBlocks>[1])
       loadedRef.current = true
     })()
     return () => {
@@ -73,7 +79,7 @@ export default function NoteBodyEditor({
       }
       setStatus('saving')
       try {
-        const blocks = editor.document
+        const blocks = await assets.prepareForSave(editor)
         const body = await preserveBlocks(await editor.blocksToMarkdownLossy(toMarkdownBlocks(blocks)), blocks)
         // 최신 frontmatter/mtime 을 읽어 본문만 교체 (병행 수정된 메타 필드 보존)
         const latest = await api.getContent(content.path)
@@ -87,7 +93,7 @@ export default function NoteBodyEditor({
     })
     saveChainRef.current = operation.then(() => {}, () => {})
     return operation
-  }, [editor, content.path])
+  }, [assets, editor, content.path])
 
   useEffect(() => {
     const deleted = (event: Event) => {

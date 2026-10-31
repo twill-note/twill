@@ -38,6 +38,7 @@ import { dialog } from '../dialog'
 import ImageAnnotator from './ImageAnnotator'
 import ImageLightbox from './ImageLightbox'
 import { normalizeUserCodeFences } from '../chatMarkdown'
+import { registerRestartGuard } from '../restartGuards'
 import { useSelectionStableValue } from '../useSelectionStableValue'
 import MentionPopover, { type MentionState } from './MentionPopover'
 import { MermaidExpandButton, MermaidPreview } from './MermaidBlock'
@@ -937,6 +938,12 @@ export default function ByeoriPanel({
   const [previewImage, setPreviewImage] = useState<ChatImage | null>(null)
   const closePreviewImage = useCallback(() => setPreviewImage(null), [])
   const [uploadBusy, setUploadBusy] = useState(false)
+  const uploadCount = useRef(0)
+  const pendingUploads = useRef(new Set<Promise<void>>())
+  const [fileDropOver, setFileDropOver] = useState(false)
+  const dragDepth = useRef(0)
+  const [composerHeight, setComposerHeight] = useState(84)
+  const composerResize = useRef<{ y: number; height: number } | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   /** 복구한 명시적 문서 요청은 사용자가 다른 문서를 열었어도 원래 경로를 다시 보낸다. */
   const [draftDocumentPath, setDraftDocumentPath] = useState<string | null>(initialDraft?.documentPath ?? null)
@@ -1104,6 +1111,10 @@ export default function ByeoriPanel({
       window.removeEventListener('blur', endSelection)
     }
   }, [])
+
+  useEffect(() => registerRestartGuard(async () => {
+    while (pendingUploads.current.size) await Promise.all(pendingUploads.current)
+  }), [])
 
   // 실행 시간은 서버 이벤트 도착 여부와 독립적으로 1초마다 갱신한다. 멈춘 연결도 "진행 중"처럼
   // 보이지 않게, busy가 해제되면 타이머도 바로 정리한다.
@@ -1338,6 +1349,7 @@ export default function ByeoriPanel({
 
   // ── 전송 / steer ──
   const send = async () => {
+    if (uploadCount.current > 0) return
     const text = prompt.trim()
     if (!text && attachments.length === 0) return
     setUiError(null)
@@ -1387,23 +1399,35 @@ export default function ByeoriPanel({
   }
 
   /** 파일 첨부 — 업로드 후 입력창 위 칩으로 표시. 이미지는 ✏️ 로 주석 편집 가능. */
-  const attachFiles = async (list: Iterable<File>) => {
+  const attachFiles = (list: Iterable<File>) => {
+    const files = Array.from(list)
+    if (!files.length) return Promise.resolve()
     setUiError(null)
+    uploadCount.current += 1
     setUploadBusy(true)
-    try {
-      for (const file of list) {
-        const url = await api.uploadAsset(file)
-        const kind = file.type.startsWith('image/') ? 'image' : 'file'
-        setAttachments((prev) => [...prev, { url, name: file.name || (kind === 'image' ? 'image' : 'file'), kind }])
+    const operation = (async () => {
+      const errors: string[] = []
+      for (const file of files) {
+        try {
+          const url = await api.uploadAsset(file)
+          const kind = file.type.startsWith('image/') ? 'image' : 'file'
+          setAttachments((prev) => [...prev, { url, name: file.name || (kind === 'image' ? 'image' : 'file'), kind }])
+        } catch (error) {
+          errors.push(`${file.name}: ${(error as Error).message}`)
+        }
       }
-    } catch (e) {
-      setUiError(`파일 업로드 실패: ${(e as Error).message}`)
-    } finally {
-      setUploadBusy(false)
-    }
+      if (errors.length) setUiError(`파일 업로드 실패: ${errors.join(' · ')}`)
+    })().finally(() => {
+      uploadCount.current -= 1
+      setUploadBusy(uploadCount.current > 0)
+      pendingUploads.current.delete(operation)
+    })
+    pendingUploads.current.add(operation)
+    return operation
   }
 
   const sendSteer = () => {
+    if (uploadCount.current > 0) return
     const text = prompt.trim()
     if (!active?.busy || !active.turnId || (!text && attachments.length === 0)) return
     const images = attachments.filter((attachment) => attachment.kind === 'image')
@@ -1611,7 +1635,32 @@ export default function ByeoriPanel({
     <div ref={findScopeRef} tabIndex={-1} className="relative flex h-full flex-col bg-white outline-none" data-ai-conversation={activeSessionId ?? 'new'}
       onClick={event => {
         if (window.getSelection()?.isCollapsed && event.target instanceof Element && !event.target.closest('input, textarea, button, a, [role="separator"], [contenteditable="true"]')) event.currentTarget.focus({ preventScroll: true })
+      }}
+      onDragEnter={event => {
+        if (!event.dataTransfer.types.includes('Files')) return
+        event.preventDefault(); event.stopPropagation()
+        dragDepth.current += 1
+        setFileDropOver(true)
+      }}
+      onDragOver={event => {
+        if (!event.dataTransfer.types.includes('Files')) return
+        event.preventDefault(); event.stopPropagation()
+        event.dataTransfer.dropEffect = 'copy'
+      }}
+      onDragLeave={event => {
+        if (!event.dataTransfer.types.includes('Files')) return
+        event.stopPropagation()
+        dragDepth.current = Math.max(0, dragDepth.current - 1)
+        if (!dragDepth.current) setFileDropOver(false)
+      }}
+      onDrop={event => {
+        if (!event.dataTransfer.types.includes('Files')) return
+        event.preventDefault(); event.stopPropagation()
+        dragDepth.current = 0
+        setFileDropOver(false)
+        void attachFiles(event.dataTransfer.files)
       }}>
+      {fileDropOver && <div className="pointer-events-none absolute inset-1 z-40 flex items-center justify-center rounded-xl border-2 border-dashed border-[#4a9eff] bg-white/90" role="status"><span className="rounded-lg bg-[#f1f1ef] px-4 py-3 text-[13px] text-[#37352f]">{tr('파일이나 이미지를 놓아 첨부')}</span></div>}
       {/* 헤더에는 선택한 대화 하나만 두고, 목록·수정은 드롭다운에서 처리한다. */}
       <div className="relative flex h-8 shrink-0 items-center gap-2 border-b border-[#e9e9e7] bg-[#f7f7f5] px-3 text-[12px] text-[#5f5e5b]">
         <button
@@ -2303,9 +2352,32 @@ export default function ByeoriPanel({
             active?.busy ? 'border-[#d9ccff] bg-[#fdfcff]' : 'border-[#e3e2e0]'
           }`}
         >
+          <div role="separator" tabIndex={0} aria-label={tr('입력창 높이 조절')} aria-orientation="horizontal" aria-valuemin={68} aria-valuenow={composerHeight} aria-valuemax={Math.max(68, Math.floor((findScopeRef.current?.clientHeight ?? 720) * 0.5))}
+            className="flex h-3 cursor-row-resize touch-none select-none items-center justify-center rounded-t-xl hover:bg-[#f1f1ef] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#4a9eff]"
+            title={tr('위아래로 드래그하여 입력창 높이 조절')}
+            onPointerDown={event => {
+              if (event.button !== 0) return
+              event.preventDefault()
+              composerResize.current = { y: event.clientY, height: inputRef.current?.clientHeight ?? composerHeight }
+              event.currentTarget.setPointerCapture(event.pointerId)
+            }}
+            onPointerMove={event => {
+              if (!composerResize.current) return
+              setComposerHeight(Math.max(68, Math.min((findScopeRef.current?.clientHeight ?? 720) * 0.5, composerResize.current.height + composerResize.current.y - event.clientY)))
+            }}
+            onLostPointerCapture={() => { composerResize.current = null }}
+            onPointerUp={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId) }}
+            onKeyDown={event => {
+              if (!['ArrowUp', 'ArrowDown', 'Home'].includes(event.key)) return
+              event.preventDefault()
+              setComposerHeight(height => event.key === 'Home' ? 84 : Math.max(68, Math.min((findScopeRef.current?.clientHeight ?? 720) * 0.5, height + (event.key === 'ArrowUp' ? 24 : -24))))
+            }}>
+            <span className="h-0.5 w-9 rounded-full bg-[#c8c7c4]" />
+          </div>
           <textarea
             ref={inputRef}
             className="block min-h-[68px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[13px] outline-none"
+            style={{ height: composerHeight, maxHeight: '45vh' }}
             rows={3}
             placeholder={
               taskScopeMismatch && !active?.busy
@@ -2403,9 +2475,9 @@ export default function ByeoriPanel({
               }`}
               onClick={active?.busy ? sendSteer : send}
               disabled={
-                active?.busy
+                uploadBusy || (active?.busy
                   ? (!prompt.trim() && attachments.length === 0) || !active.turnId || active.cancelRequested
-                  : (!prompt.trim() && attachments.length === 0) || limitBlocked || taskScopeMismatch
+                  : (!prompt.trim() && attachments.length === 0) || limitBlocked || taskScopeMismatch)
               }
               title={
                 active?.busy

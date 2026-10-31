@@ -692,5 +692,8 @@
   "화면에 맞춤": "Fit to screen",
   "이미지 복사": "Copy image",
   "이미지 복사에 실패했습니다.": "Could not copy the image.",
-  "이미지를 불러올 수 없습니다.": "Could not load the image."
+  "이미지를 불러올 수 없습니다.": "Could not load the image.",
+  "파일이나 이미지를 놓아 첨부": "Drop files or images to attach",
+  "입력창 높이 조절": "Resize message input",
+  "위아래로 드래그하여 입력창 높이 조절": "Drag up or down to resize the message input"
 }

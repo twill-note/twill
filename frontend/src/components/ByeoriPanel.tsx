@@ -37,6 +37,8 @@ import { useAppStore } from '../store'
 import { dialog } from '../dialog'
 import ImageAnnotator from './ImageAnnotator'
 import ImageLightbox from './ImageLightbox'
+import { normalizeUserCodeFences } from '../chatMarkdown'
+import { useSelectionStableValue } from '../useSelectionStableValue'
 import MentionPopover, { type MentionState } from './MentionPopover'
 import { MermaidExpandButton, MermaidPreview } from './MermaidBlock'
 import { subscribeWorkspaceScopesChanged } from '../workspaceScopeEvents'
@@ -132,7 +134,7 @@ function ChatCodeBlock({
   const source = nodeText(children).replace(/\n$/, '')
   return (
     <div className="group relative my-2 min-w-0">
-      <pre {...props} className={`!my-0 pr-10 ${className}`}>{children}</pre>
+      <pre {...props} className={`!my-0 ${className}`} style={{ paddingRight: '2.5rem' }}>{children}</pre>
       {source && (
         <ChatCopyButton
           value={source}
@@ -356,13 +358,13 @@ function ChatImageGallery({
 }
 
 const MessageBubble = memo(function MessageBubble({
-  m,
+  m: incomingMessage,
   root,
   workspaceTree,
   openFile,
   openErdDesigner,
   onPreviewImage,
-  displayContent,
+  displayContent: incomingDisplayContent,
 }: {
   m: AiMessage
   root: string | null
@@ -373,6 +375,8 @@ const MessageBubble = memo(function MessageBubble({
   /** 순서 계획 세션에서만 결론 JSON을 제거한 표시용 원문. */
   displayContent?: string
 }) {
+  const messageRef = useRef<HTMLDivElement>(null)
+  const { m, displayContent } = useSelectionStableValue({ m: incomingMessage, displayContent: incomingDisplayContent }, messageRef)
   // 스트리밍 Markdown 파싱은 낮은 우선순위로 미뤄 입력 이벤트가 먼저 화면에 반영되게 한다.
   const content = displayContent ?? m.content
   const deferredContent = useDeferredValue(content)
@@ -419,7 +423,7 @@ const MessageBubble = memo(function MessageBubble({
   // react-markdown 은 raw HTML 을 렌더하지 않으므로 XSS 안전, 링크는 새 탭 + noopener.
   if (m.role === 'assistant') {
     return (
-      <div className="min-w-0">
+      <div ref={messageRef} className="min-w-0">
         <ChatImageGallery images={m.images} variant="assistant" onPreview={onPreviewImage} />
         {(content || m.streaming) && (
           <div className="chat-md chat-assistant-bubble inline-block max-w-[92%] break-words rounded-lg bg-[#f7f7f5] px-3 py-2 text-left text-[13px] text-[#37352f]">
@@ -450,7 +454,7 @@ const MessageBubble = memo(function MessageBubble({
         ? '추가 지시 전달 실패'
         : undefined
   return (
-    <div className="min-w-0 text-right">
+    <div ref={messageRef} className="min-w-0 text-right">
       <ChatImageGallery images={m.images} variant="user" onPreview={onPreviewImage} />
       {(m.content || m.streaming) && (
         <div
@@ -459,7 +463,7 @@ const MessageBubble = memo(function MessageBubble({
           title={deliveryLabel}
         >
           <ReactMarkdown remarkPlugins={userRemarkPlugins} urlTransform={chatUrlTransform} components={markdownComponents}>
-            {m.content}
+            {normalizeUserCodeFences(m.content)}
           </ReactMarkdown>
           {m.streaming && <span className="ml-0.5 inline-block h-3 w-1 animate-pulse bg-[#37352f] align-middle" />}
           {deliveryLabel && <span className="sr-only">{deliveryLabel}</span>}
@@ -964,6 +968,7 @@ export default function ByeoriPanel({
   const findScopeRef = useRef<HTMLDivElement>(null)
   const [findOpen, setFindOpen] = useState(false)
   const stickBottomRef = useRef(true)
+  const selectingText = useRef(false)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const sessionDeleteConfirmRef = useRef<HTMLButtonElement>(null)
   const [mention, setMention] = useState<MentionState>({ active: false, query: '', anchor: null })
@@ -1081,10 +1086,24 @@ export default function ByeoriPanel({
     stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60
   }
   useEffect(() => {
-    if (stickBottomRef.current && !findOpen) {
+    const selection = window.getSelection()
+    const hasSelection = selection && !selection.isCollapsed && scrollRef.current?.contains(selection.anchorNode)
+    if (stickBottomRef.current && !findOpen && !selectingText.current && !hasSelection) {
       scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight })
     }
   }, [active?.messages, active?.id, findOpen])
+
+  useEffect(() => {
+    const endSelection = () => { selectingText.current = false }
+    window.addEventListener('pointerup', endSelection)
+    window.addEventListener('pointercancel', endSelection)
+    window.addEventListener('blur', endSelection)
+    return () => {
+      window.removeEventListener('pointerup', endSelection)
+      window.removeEventListener('pointercancel', endSelection)
+      window.removeEventListener('blur', endSelection)
+    }
+  }, [])
 
   // 실행 시간은 서버 이벤트 도착 여부와 독립적으로 1초마다 갱신한다. 멈춘 연결도 "진행 중"처럼
   // 보이지 않게, busy가 해제되면 타이머도 바로 정리한다.
@@ -1590,8 +1609,8 @@ export default function ByeoriPanel({
 
   return (
     <div ref={findScopeRef} tabIndex={-1} className="relative flex h-full flex-col bg-white outline-none" data-ai-conversation={activeSessionId ?? 'new'}
-      onPointerDown={event => {
-        if (event.target instanceof Element && !event.target.closest('input, textarea, button, a, [contenteditable="true"]')) event.currentTarget.focus({ preventScroll: true })
+      onClick={event => {
+        if (window.getSelection()?.isCollapsed && event.target instanceof Element && !event.target.closest('input, textarea, button, a, [role="separator"], [contenteditable="true"]')) event.currentTarget.focus({ preventScroll: true })
       }}>
       {/* 헤더에는 선택한 대화 하나만 두고, 목록·수정은 드롭다운에서 처리한다. */}
       <div className="relative flex h-8 shrink-0 items-center gap-2 border-b border-[#e9e9e7] bg-[#f7f7f5] px-3 text-[12px] text-[#5f5e5b]">
@@ -1881,7 +1900,7 @@ export default function ByeoriPanel({
       {active?.sourceTask && <div className="shrink-0 border-b border-[#e9e9e7] px-3 py-2"><TaskSourceBanner session={active} openFile={openFile} /></div>}
       {/* 메시지 스트림 */}
       <DocumentFind key={activeSessionId ?? 'new'} scope={findScopeRef} body={scrollRef} scroll={scrollRef} kind="chat" onOpenChange={setFindOpen} />
-      <div ref={scrollRef} onScroll={onScroll} data-ai-message-scroll className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+      <div ref={scrollRef} onScroll={onScroll} onPointerDown={() => { selectingText.current = true }} data-ai-message-scroll className="min-h-0 flex-1 select-text space-y-2.5 overflow-y-auto p-3">
         {!active && sessionsLoaded && (
           <div className="mt-10 flex flex-col items-center gap-2 text-center text-[12px] text-[#9b9a97]">
             <span className="text-2xl">🤖</span>

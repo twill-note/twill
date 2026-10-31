@@ -328,7 +328,8 @@ body {
 
 /* ─── 벼리 채팅 말풍선 안 Markdown (.chat-md) ───
    색은 말풍선에서 상속(테마 대응), 배경·경계는 반투명 회색이라 라이트/다크 공용 */
-.chat-md { line-height: 1.55; }
+.chat-md { line-height: 1.55; user-select: text; -webkit-user-select: text; }
+.chat-md button { user-select: none; -webkit-user-select: none; }
 .bn-editor [data-content-type='image'] img { cursor: zoom-in; }
 .chat-md > *:first-child { margin-top: 0; }
 .chat-md > *:last-child { margin-bottom: 0; }

@@ -36,6 +36,7 @@ import { isMemorySavedForRun } from '../aiMemory'
 import { useAppStore } from '../store'
 import { dialog } from '../dialog'
 import ImageAnnotator from './ImageAnnotator'
+import ImageLightbox from './ImageLightbox'
 import MentionPopover, { type MentionState } from './MentionPopover'
 import { MermaidExpandButton, MermaidPreview } from './MermaidBlock'
 import { subscribeWorkspaceScopesChanged } from '../workspaceScopeEvents'
@@ -350,58 +351,6 @@ function ChatImageGallery({
           onPreview={onPreview}
         />
       ))}
-    </div>
-  )
-}
-
-function ChatImageLightbox({ image, onClose }: { image: ChatImage; onClose: () => void }) {
-  const closeRef = useRef<HTMLButtonElement>(null)
-
-  useEffect(() => {
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    closeRef.current?.focus()
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-      if (event.key === 'Tab') {
-        event.preventDefault()
-        closeRef.current?.focus()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      previousFocus?.focus()
-    }
-  }, [onClose])
-
-  const label = image.alt || image.name || '이미지 미리보기'
-  return (
-    <div
-      className="fixed inset-0 z-[140] flex items-center justify-center bg-black/75 p-4 backdrop-blur-[2px]"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose()
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-label={label}
-    >
-      <div className="flex max-h-full max-w-full flex-col overflow-hidden rounded-xl border border-white/15 bg-[#171717] shadow-2xl">
-        <div className="flex shrink-0 items-center gap-3 border-b border-white/10 px-3 py-2 text-white">
-          <span className="min-w-0 flex-1 truncate text-[12px] text-white/80">{image.name || label}</span>
-          <button
-            ref={closeRef}
-            type="button"
-            className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-[14px] text-white hover:bg-white/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
-            onClick={onClose}
-            aria-label={tr("이미지 미리보기 닫기")}
-          >
-            ✕
-          </button>
-        </div>
-        <div className="flex min-h-0 items-center justify-center bg-black p-2">
-          <img src={image.url} alt={label} className="max-h-[calc(100vh-6rem)] max-w-[calc(100vw-3rem)] object-contain" />
-        </div>
-      </div>
     </div>
   )
 }
@@ -2556,7 +2505,7 @@ export default function ByeoriPanel({
           onClose={() => setAnnotatingUrl(null)}
         />
       )}
-      {previewImage && <ChatImageLightbox image={previewImage} onClose={closePreviewImage} />}
+      {previewImage && <ImageLightbox key={previewImage.url} image={previewImage} onClose={closePreviewImage} />}
     </div>
   )
 }

@@ -1,6 +1,7 @@
 import DocumentFind from './DocumentFind'
 import { useImageClipboard } from '../imageClipboard'
 import { createDocumentAssets, normalizeDocumentAssets } from '../documentAssets'
+import ImageLightbox, { type PreviewImage } from './ImageLightbox'
 import { useShallow } from 'zustand/react/shallow'
 import { DOCUMENT_DELETED, DOCUMENT_RELOCATED, documentIsWithin, remapDocumentPath, registerDocumentSave, type DocumentRelocation } from '../documentPaths'
 import { registerRestartGuard } from '../restartGuards'
@@ -1484,6 +1485,8 @@ function CodeCopyButton({ wrapperRef }: { wrapperRef: React.RefObject<HTMLDivEle
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function ImageAnnotateButton({ wrapperRef, editor }: { wrapperRef: React.RefObject<HTMLDivElement | null>; editor: any }) {
   useImageClipboard(wrapperRef, editor)
+  const [preview, setPreview] = useState<PreviewImage | null>(null)
+  const closePreview = useCallback(() => setPreview(null), [])
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null)
   const [target, setTarget] = useState<{ blockId: string; url: string } | null>(null)
   const [modal, setModal] = useState<{ url: string; blockId: string } | null>(null)
@@ -1491,6 +1494,11 @@ export function ImageAnnotateButton({ wrapperRef, editor }: { wrapperRef: React.
   useEffect(() => {
     const wrapper = wrapperRef.current
     if (!wrapper) return
+    const onClick = (event: MouseEvent) => {
+      const image = event.target
+      if (!(image instanceof HTMLImageElement) || !image.closest('[data-content-type="image"]')) return
+      setPreview({ url: image.src, name: image.alt })
+    }
     const onOver = (e: MouseEvent) => {
       const t = e.target as HTMLElement
       if (t.closest('[data-image-annotate]')) return
@@ -1517,7 +1525,11 @@ export function ImageAnnotateButton({ wrapperRef, editor }: { wrapperRef: React.
       setTarget({ blockId, url: imgEl.src })
     }
     wrapper.addEventListener('mouseover', onOver)
-    return () => wrapper.removeEventListener('mouseover', onOver)
+    wrapper.addEventListener('click', onClick)
+    return () => {
+      wrapper.removeEventListener('mouseover', onOver)
+      wrapper.removeEventListener('click', onClick)
+    }
   }, [wrapperRef])
 
   const handleSave = (newUrl: string) => {
@@ -1532,6 +1544,7 @@ export function ImageAnnotateButton({ wrapperRef, editor }: { wrapperRef: React.
 
   return (
     <>
+      {preview && <ImageLightbox key={preview.url} image={preview} onClose={closePreview} />}
       {pos && target && (
         <button
           type="button"

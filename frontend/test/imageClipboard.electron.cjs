@@ -78,7 +78,7 @@ app.whenReady().then(async () => {
         })()`)
         win.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
         win.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
-        await wait(() => run(`(() => { const img = document.querySelectorAll('${prefix}.bn-editor img')[${index}]; return !!img.closest('.ProseMirror-selectednode') && img.closest('.bn-editor') === document.activeElement })()`), viewer + ' image selection missing')
+        await wait(() => run(`!!document.querySelector('[aria-label="이미지 확대"]')`), viewer + ' image preview missing')
         // Chromium's native copy command follows the same DOM copy event as Cmd/Ctrl+C.
         win.webContents.copy()
         await wait(() => !clipboard.readImage().isEmpty(), viewer + ' image ' + index + ' not copied')
@@ -93,6 +93,7 @@ app.whenReady().then(async () => {
         win.webContents.paste()
         await wait(() => run(`window.qaPasted?.some(file => file.type === 'image/png' && file.size > 0)`), viewer + ' image paste missing')
         await run(`document.getElementById('qa-paste').remove()`)
+        await run(`document.querySelector('[aria-label="이미지 미리보기 닫기"]').click()`)
       }
       // Copying text must still use BlockNote's text/HTML behavior.
       await run(`(() => {

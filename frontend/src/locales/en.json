@@ -685,5 +685,12 @@
   " (기본)": " (Default)",
   "graph TD\n  A[시작] --> B{조건}\n  B -->|예| C[동작]\n  B -->|아니오| D[종료]": "graph TD\n  A[Start] --> B{Condition}\n  B -->|Yes| C[Action]\n  B -->|No| D[End]",
   ")를 찾을 수 없습니다. 다음 질문은 등록된 경로를 확인한 뒤 보내세요.": ") could not be found. Check the registered path before sending the next request.",
-  "추가": "Add"
+  "추가": "Add",
+  "이미지 축소": "Zoom out",
+  "이미지 확대": "Zoom in",
+  "이미지 배율": "Image zoom",
+  "화면에 맞춤": "Fit to screen",
+  "이미지 복사": "Copy image",
+  "이미지 복사에 실패했습니다.": "Could not copy the image.",
+  "이미지를 불러올 수 없습니다.": "Could not load the image."
 }

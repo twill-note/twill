@@ -175,7 +175,15 @@ jobs:
         timeout-minutes: 3
         run: |
           $codex = Join-Path $env:TWILL_QA_INSTALL_DIRECTORY 'resources/codex-runtime/bin/codex.exe'
-          & .\backend\.venv\Scripts\python.exe scripts/verify_windows_codex.py $codex --expected-shell pwsh.exe
+          $testOutput = & .\backend\.venv\Scripts\python.exe scripts/verify_windows_codex.py $codex --expected-shell pwsh.exe 2>&1
+          $testExitCode = $LASTEXITCODE
+          $testOutput | ForEach-Object { Write-Host $_ }
+          if ($testExitCode -ne 0) {
+            $failure = ($testOutput | Select-Object -Last 40) -join "`n"
+            $failure = $failure.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host "::error title=Windows Codex sandbox verification::$failure"
+            exit $testExitCode
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: Twill-${{ runner.os }}-${{ runner.arch }}

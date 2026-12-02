@@ -215,9 +215,13 @@ async def stop_codex_process(proc, timeout: float = 3) -> None:
             killer.kill()
             await killer.wait()
             raise
-        if killer.returncode != 0 and proc.returncode is None:
-            raise RuntimeError('Codex 프로세스를 종료하지 못했습니다.')
-        await asyncio.wait_for(proc.wait(), timeout=timeout)
+        try:
+            # taskkill can report that the PID is gone before asyncio observes exit.
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            if killer.returncode != 0:
+                raise RuntimeError('Codex 프로세스를 종료하지 못했습니다.') from exc
+            raise
         return
     # Every managed Codex command starts a new session. Reap that session even
     # if the npm parent has exited while its Rust child still owns a pipe.

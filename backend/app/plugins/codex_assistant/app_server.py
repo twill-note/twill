@@ -154,7 +154,10 @@ class AppServerClient:
                 await self._handshake(options)
             except (Exception, asyncio.CancelledError):
                 if self._proc:
-                    await self._stop()
+                    try:
+                        await self._stop()
+                    except Exception as exc:
+                        log.warning("Codex app-server startup cleanup failed (%s)", type(exc).__name__)
                 raise
 
     async def _spawn(self) -> dict:
@@ -305,8 +308,17 @@ class AppServerClient:
             await self._stop()
 
     async def _stop(self) -> None:
-        if self._proc:
-            await stop_codex_process(self._proc)
+        proc = self._proc
+        if proc and self._windows and proc.stdin:
+            # A stdio app-server shuts down after EOF. Let it release its own
+            # sandbox children before resorting to taskkill on Windows.
+            proc.stdin.close()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3)
+            except asyncio.TimeoutError:
+                await stop_codex_process(proc)
+        elif proc:
+            await stop_codex_process(proc)
         tasks = [task for task in (self._reader_task, self._stderr_task) if task] + list(self._server_tasks)
         for task in self._server_tasks:
             task.cancel()

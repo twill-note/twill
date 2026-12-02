@@ -64,7 +64,13 @@ exit $LASTEXITCODE
             raise RuntimeError(f"Expected Windows PowerShell 5.1, got {lines[0]} from {shell}.")
         return shell, lines[0]
     finally:
-        await client.stop()
+        failure = sys.exception()
+        try:
+            await client.stop()
+        except Exception as cleanup_error:
+            if failure is None:
+                raise
+            failure.add_note(f"Codex app-server cleanup also failed ({type(cleanup_error).__name__}).")
 
 
 def main() -> None:

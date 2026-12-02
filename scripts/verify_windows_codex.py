@@ -43,14 +43,16 @@ $OutputEncoding = [Console]::OutputEncoding
 $PSVersionTable.PSVersion.ToString()
 {checks}git --version
 if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}
-git -c core.quotePath=false status --short
+git --no-optional-locks -c core.quotePath=false status --short
 exit $LASTEXITCODE
 """
         encoded = base64.b64encode(probe.encode("utf-16-le")).decode("ascii")
         result = await client.request("command/exec", {
             "command": [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
             "cwd": str(workspace),
-            "sandboxPolicy": {"type": "workspaceWrite", "writableRoots": [str(workspace)], "networkAccess": True},
+            # The named workspace profile resolves writable roots against this
+            # request's cwd instead of the server's legacy policy projection.
+            "permissionProfile": ":workspace",
             "timeoutMs": 20_000,
         })
         lines = result["stdout"].splitlines()
@@ -88,7 +90,7 @@ def main() -> None:
     executable = args.executable.resolve(strict=True)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
     with TemporaryDirectory(prefix="twill-codex-shell-") as directory:
-        root = Path(directory)
+        root = Path(directory).resolve(strict=True)
         codex_home = root / "codex-home"
         codex_home.mkdir()
         (codex_home / "config.toml").write_text('[windows]\nsandbox = "unelevated"\n', encoding="utf-8")

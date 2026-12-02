@@ -19,10 +19,12 @@ from collections import deque
 import inspect
 import json
 import logging
+import ntpath
+import re
 import uuid
 from typing import Any, Callable
 
-from .cli import codex_app_server_launch, stop_codex_process
+from .cli import WindowsShellNotFoundError, codex_app_server_launch, is_windows_store_powershell, stop_codex_process
 
 log = logging.getLogger("plugins.codex_assistant.app_server")
 
@@ -31,7 +33,58 @@ DynamicToolHandler = Callable[[Any], Any]
 
 
 class AppServerError(RuntimeError):
-    pass
+    def __init__(
+        self, message: str, *, rpc_code: int | None = None, shell_spawn_error: int | str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.rpc_code = rpc_code
+        self.shell_spawn_error = shell_spawn_error
+
+
+_WINDOWS_CREATE_PROCESS = re.compile(
+    r"\bCreateProcess(?:AsUser)?W failed\s*:\s*(\d+)\b", re.IGNORECASE
+)
+_SPAWN_EPERM = re.compile(r"\bspawn\s+EPERM\b", re.IGNORECASE)
+
+
+def windows_shell_spawn_error(message: object) -> int | str | None:
+    """Extract the process-creation code without retaining the command or cwd."""
+    if not isinstance(message, str):
+        return None
+    match = _WINDOWS_CREATE_PROCESS.search(message)
+    if match:
+        return int(match[1])
+    return "EPERM" if _SPAWN_EPERM.search(message) else None
+
+
+def windows_shell_spawn_message(code: int | str) -> str:
+    if code == "EPERM":
+        return (
+            "Windows에서 명령에 필요한 프로세스를 시작할 권한이 거부되었습니다 (EPERM). "
+            "Twill을 완전히 종료한 뒤 다시 실행해 보세요. 문제가 계속되면 진단 로그를 확인하세요."
+        )
+    cause = "액세스가 거부되어 " if code == 5 else ""
+    error = f" (오류 {code})" if code != "unknown" else ""
+    return (
+        f"Windows에서 {cause}셸 프로세스를 시작하지 못했습니다{error}. "
+        "Twill을 완전히 종료한 뒤 다시 실행해 보세요. "
+        "문제가 계속되면 진단 로그에서 PowerShell 경로와 Windows 오류 코드를 확인하세요."
+    )
+
+
+def command_shell_spawn_error(item: dict) -> int | str | None:
+    """Recognize Codex's launch-failure item, which can share the failed status of an exit."""
+    exit_code = item.get("exitCode", item.get("exit_code"))
+    if item.get("status") != "failed" or item.get("processId") or exit_code not in (None, -1):
+        return None
+    output = item.get("aggregatedOutput")
+    if not isinstance(output, str):
+        return None
+    if output.lstrip().lower().startswith("failed to create unified exec process:"):
+        return windows_shell_spawn_error(output) or "unknown"
+    if output.lstrip().lower().startswith("createprocess"):
+        return windows_shell_spawn_error(output)
+    return None
 
 
 def _app_server_command(binary: str) -> tuple[str, str]:
@@ -71,6 +124,10 @@ class AppServerClient:
         self._initialized = False
         self.maintenance_reason: str | None = None
         self.shell_context = ""
+        self._windows = False
+        self._shell_path = ""
+        self._shell_version = ""
+        self._codex_version = ""
         self._approval_policies: dict[str, str] = {}
         self._approvals: dict[str, dict] = {}
         self._server_tasks: set[asyncio.Task] = set()
@@ -78,6 +135,10 @@ class AppServerClient:
     # ─────────────────────────────────────────────────────────
     # 프로세스 라이프사이클
     # ─────────────────────────────────────────────────────────
+    @property
+    def uses_windows_shell(self) -> bool:
+        return self._windows
+
     async def ensure_started(self) -> None:
         if self.maintenance_reason:
             raise AppServerError(self.maintenance_reason)
@@ -88,40 +149,29 @@ class AppServerClient:
                 raise AppServerError(self.maintenance_reason)
             if self._proc and self._proc.returncode is None and self._initialized:
                 return
-            await self._spawn()
-            await self._handshake()
+            try:
+                options = await self._spawn()
+                await self._handshake(options)
+            except (Exception, asyncio.CancelledError):
+                if self._proc:
+                    await self._stop()
+                raise
 
-    async def _spawn(self) -> None:
+    async def _spawn(self) -> dict:
         # read loop 사망 후 재시작하는 경우, 이전 프로세스가 살아있으면 고아로 남지 않게 정리
         if self._proc and self._proc.returncode is None:
             log.warning("terminating stale app-server (pid=%s) before respawn", self._proc.pid)
             await self._stop()
-        # stdio is the default transport; newer Codex versions no longer accept --stdio.
-        command, options, shell = await asyncio.to_thread(codex_app_server_launch)
-        if shell:
-            version_proc = await asyncio.create_subprocess_exec(
-                shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                "$PSVersionTable.PSVersion.ToString()",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                **options,
-            )
-            try:
-                output, _ = await asyncio.wait_for(version_proc.communicate(), timeout=10)
-            except asyncio.TimeoutError:
-                await stop_codex_process(version_proc)
-                raise AppServerError("PowerShell 버전 확인 시간이 초과되었습니다.")
-            version = output.decode(errors="replace").strip()
-            if version_proc.returncode != 0 or not version:
-                raise AppServerError("PowerShell 버전을 확인하지 못했습니다.")
-            self.shell_context = (
-                f"\nWindows shell: {shell}; PowerShell version: {version}. "
-                "Use this executable explicitly for shell tools. "
-                "PowerShell 5.1 does not support && or ||; preserve conditional execution "
-                "using $? or $LASTEXITCODE. For UTF-8 output use "
-                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()."
-            )
-            log.info("Codex shell selected: path=%s version=%s sandbox=workspace-write", shell, version)
-        proc = await asyncio.create_subprocess_exec(
+        self.shell_context = self._shell_path = self._shell_version = self._codex_version = ""
+        try:
+            command, options, shell = await asyncio.to_thread(codex_app_server_launch)
+        except WindowsShellNotFoundError as exc:
+            self._log_windows_failure("shell_discovery")
+            raise AppServerError(str(exc)) from None
+        self._windows = shell is not None
+        self._shell_path = shell or ""
+        proc = await self._start_process(
+            "app_server_spawn",
             *command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -136,9 +186,25 @@ class AppServerClient:
         self._reader_task = asyncio.create_task(self._read_loop(proc))
         self._stderr_task = asyncio.create_task(self._drain_stderr(proc))
         log.info("codex app-server started (pid=%s)", proc.pid)
+        return options
 
-    async def _handshake(self) -> None:
-        result = await self.request(
+    async def _start_process(self, stage: str, *command: str, **options: Any) -> asyncio.subprocess.Process:
+        try:
+            return await asyncio.create_subprocess_exec(*command, **options)
+        except OSError as exc:
+            if not self._windows:
+                raise
+            code = getattr(exc, "winerror", None) or exc.errno or "unknown"
+            self._log_windows_failure(stage, error_code=code)
+            if stage == "shell_probe_spawn":
+                raise AppServerError(windows_shell_spawn_message(code), shell_spawn_error=code) from None
+            raise AppServerError(
+                f"Windows에서 Codex 실행 서버를 시작하지 못했습니다 (오류 {code}). "
+                "Twill을 다시 실행해 보세요. 문제가 계속되면 Codex 진단 로그를 확인하세요."
+            ) from None
+
+    async def _handshake(self, options: dict) -> None:
+        result = await self._request(
             "initialize",
             {
                 "clientInfo": {"name": "note-app", "version": "0.1.0"},
@@ -147,8 +213,92 @@ class AppServerClient:
             timeout=15,
         )
         await self.notify("initialized", {})
+        if self._windows:
+            match = re.match(r"[^/\s]+/(\d+\.\d+\.\d+(?:-[\w.]+)?)\b", str(result.get("userAgent") or ""))
+            self._codex_version = match[1] if match else "unknown"
+            await self._inspect_windows_shell(options)
         self._initialized = True
-        log.info("codex app-server initialized: %s", result.get("codexHome"))
+        log.info("codex app-server initialized")
+
+    async def _inspect_windows_shell(self, options: dict) -> None:
+        try:
+            info = await self._request("environment/info", {"environmentId": "local"}, timeout=10)
+        except AppServerError as exc:
+            if exc.rpc_code != -32601:
+                self._log_windows_failure("shell_discovery", error_code=exc.rpc_code)
+                raise AppServerError("Codex가 사용할 PowerShell 경로를 확인하지 못했습니다. Twill을 다시 실행해 보세요.") from None
+        else:
+            shell = info.get("shell")
+            path = shell.get("path") if isinstance(shell, dict) else None
+            if (not isinstance(path, str) or not ntpath.isabs(path)
+                    or ntpath.basename(path).lower() not in {"pwsh.exe", "powershell.exe"}):
+                self._log_windows_failure("shell_discovery")
+                raise AppServerError("Codex가 PowerShell을 선택하지 못했습니다. Twill을 다시 실행해 보세요.")
+            self._shell_path = path
+            if await asyncio.to_thread(is_windows_store_powershell, self._shell_path):
+                self._log_windows_failure("shell_discovery")
+                raise AppServerError(
+                    "Codex가 샌드박스에서 시작할 수 없는 Microsoft Store PowerShell을 선택했습니다. "
+                    "Twill을 완전히 종료한 뒤 다시 실행해 보세요. 문제가 계속되면 진단 로그를 확인하세요."
+                )
+        proc = await self._start_process(
+            "shell_probe_spawn", self._shell_path, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "$PSVersionTable.PSVersion.ToString()",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            **options,
+        )
+        try:
+            output, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            await stop_codex_process(proc)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            self._log_windows_failure("shell_probe_timeout")
+            raise AppServerError("PowerShell 버전 확인 시간이 초과되었습니다. Twill을 다시 실행해 보세요.") from None
+        version = output.decode("ascii", errors="replace").strip()
+        if proc.returncode != 0 or not re.fullmatch(r"\d+(?:\.\d+){1,3}(?:-[\w.]+)?", version):
+            self._log_windows_failure("shell_probe_exit", exit_code=proc.returncode)
+            raise AppServerError("PowerShell 버전을 확인하지 못했습니다. 진단 로그에서 PowerShell 경로를 확인하세요.")
+        self._shell_version = version
+        self.shell_context = (
+            f"\nThe Windows shell used by the command tool is {self._shell_path} (PowerShell {version}). "
+            "Write commands for this shell. For UTF-8 input piped to native programs, set "
+            "$OutputEncoding to [System.Text.UTF8Encoding]::new($false). "
+            "When UTF-8 console output is needed, set [Console]::OutputEncoding to the same encoding. "
+            "When reading or writing UTF-8 text files, specify the encoding explicitly."
+        )
+        if version.startswith("5."):
+            self.shell_context += (
+                " PowerShell 5.1 does not support && or ||. "
+                "Use separate lines for unconditional commands. For conditional commands, "
+                "check $? or the native program's $LASTEXITCODE immediately after it runs."
+            )
+        log.info("Codex Windows shell selected: path=%s powershell=%s codex=%s", self._shell_path, version, self._codex_version)
+
+    def _log_windows_failure(
+        self, stage: str, *, error_code: int | str | None = None, exit_code: int | None = None,
+        thread_id: str | None = None,
+    ) -> None:
+        log.warning(
+            "Codex Windows execution failed: stage=%s shell=%s powershell=%s codex=%s windows_error=%s exit_code=%s thread=%s",
+            stage, self._shell_path, self._shell_version, self._codex_version, error_code, exit_code, thread_id,
+        )
+
+    async def _read_windows_sandbox_mode(self, cwd: str | None) -> str:
+        # config/read reports the configured implementation, which can differ from
+        # the backend selected by Codex at runtime. The thread reports its policy.
+        configured_mode = "unknown"
+        try:
+            config_result = await self._request("config/read", {"cwd": cwd, "includeLayers": False}, timeout=3)
+        except (AppServerError, OSError):
+            pass
+        else:
+            config = config_result.get("config")
+            windows = config.get("windows") if isinstance(config, dict) else None
+            mode = windows.get("sandbox") if isinstance(windows, dict) else None
+            if mode in ("unelevated", "elevated", "mxc"):
+                configured_mode = mode
+        return configured_mode
 
     async def stop(self) -> None:
         async with self._start_lock:
@@ -182,22 +332,43 @@ class AppServerClient:
     async def request(self, method: str, params: dict | None = None, timeout: float = 30) -> dict:
         if method != "initialize":
             await self.ensure_started()
+        if method in {"thread/start", "thread/resume"} and self.shell_context:
+            params = {
+                **(params or {}),
+                "developerInstructions": str((params or {}).get("developerInstructions") or "") + self.shell_context,
+            }
+            # Collect the optional diagnostics before creating or resuming the
+            # thread so a diagnostic request cannot invalidate a successful reply.
+            configured_mode = await self._read_windows_sandbox_mode(params.get("cwd"))
+            result = await self._request(method, params, timeout)
+            policy = result.get("sandbox")
+            thread = result.get("thread")
+            log.info(
+                "Codex Windows thread sandbox: policy=%s configured_implementation=%s thread=%s",
+                policy.get("type") if isinstance(policy, dict) else None,
+                configured_mode,
+                thread.get("id") if isinstance(thread, dict) else None,
+            )
+            return result
+        return await self._request(method, params, timeout)
+
+    async def _request(self, method: str, params: dict | None = None, timeout: float = 30) -> dict:
         if not self._proc or not self._proc.stdin:
             raise AppServerError("app-server 프로세스가 실행 중이 아닙니다")
-        if method in {"thread/start", "thread/resume"} and self.shell_context:
-            params = {**(params or {}), "developerInstructions": str((params or {}).get("developerInstructions") or "") + self.shell_context}
         msg_id = self._next_id
         self._next_id += 1
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[msg_id] = fut
         payload = {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params or {}}
-        self._proc.stdin.write((json.dumps(payload) + "\n").encode())
-        await self._proc.stdin.drain()
         try:
+            self._proc.stdin.write((json.dumps(payload) + "\n").encode())
+            await self._proc.stdin.drain()
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
-            self._pending.pop(msg_id, None)
             raise AppServerError(f"{method} 요청 시간 초과 ({timeout}s)")
+        finally:
+            if self._pending.get(msg_id) is fut:
+                self._pending.pop(msg_id)
 
     async def notify(self, method: str, params: dict | None = None) -> None:
         if not self._proc or not self._proc.stdin:
@@ -323,8 +494,13 @@ class AppServerClient:
             async for line in proc.stderr:
                 text = line.decode(errors="replace").strip()
                 if text and proc is self._proc:
-                    self._stderr_tail.append(text)
-                    log.debug("app-server stderr: %s", text)
+                    if self._windows:
+                        code = windows_shell_spawn_error(text)
+                        if code is not None:
+                            self._log_windows_failure("process_spawn", error_code=code)
+                    else:
+                        self._stderr_tail.append(text)
+                        log.debug("app-server stderr: %s", text)
         except asyncio.CancelledError:
             pass
         except Exception:  # noqa: BLE001
@@ -340,7 +516,10 @@ class AppServerClient:
                 try:
                     msg = json.loads(text)
                 except json.JSONDecodeError:
-                    log.debug("non-JSON stdout: %s", text[:120])
+                    if self._windows:
+                        log.debug("non-JSON app-server stdout (length=%s)", len(text))
+                    else:
+                        log.debug("non-JSON stdout: %s", text[:120])
                     continue
                 if not isinstance(msg, dict):
                     continue
@@ -349,11 +528,13 @@ class AppServerClient:
                     if fut and not fut.done():
                         if "error" in msg:
                             err = msg["error"]
-                            fut.set_exception(
-                                AppServerError(
-                                    err.get("message", "RPC error") if isinstance(err, dict) else str(err)
-                                )
-                            )
+                            message = str(err.get("message") or "RPC error") if isinstance(err, dict) else str(err)
+                            rpc_code = err.get("code") if isinstance(err, dict) else None
+                            spawn_error = windows_shell_spawn_error(message) if self._windows else None
+                            if spawn_error is not None:
+                                self._log_windows_failure("process_spawn", error_code=spawn_error)
+                                message = windows_shell_spawn_message(spawn_error)
+                            fut.set_exception(AppServerError(message, rpc_code=rpc_code, shell_spawn_error=spawn_error))
                         else:
                             fut.set_result(msg.get("result") or {})
                     continue
@@ -370,6 +551,8 @@ class AppServerClient:
                     continue
                 if method in {"turn/completed", "thread/closed"}:
                     self.clear_approvals(str(params.get("threadId") or ""))
+                if self._windows:
+                    params = self._diagnose_windows_notification(method, params)
                 for listener in list(self._listeners):
                     try:
                         listener(method, params)
@@ -414,6 +597,34 @@ class AppServerClient:
                     listener("__connection_lost__", {"detail": detail})
                 except Exception:  # noqa: BLE001
                     log.exception("listener disconnect notify error")
+
+    def _diagnose_windows_notification(self, method: str, params: dict) -> dict:
+        thread_id = params.get("threadId")
+        if method == "item/completed":
+            item = params.get("item")
+            if isinstance(item, dict) and item.get("type") in {"commandExecution", "command_execution"}:
+                spawn_error = command_shell_spawn_error(item)
+                exit_code = item.get("exitCode", item.get("exit_code"))
+                if spawn_error is not None:
+                    self._log_windows_failure("shell_spawn", error_code=spawn_error, thread_id=thread_id)
+                    return {
+                        **params,
+                        "_windows_shell_spawn_error": spawn_error,
+                        "item": {**item, "aggregatedOutput": windows_shell_spawn_message(spawn_error)},
+                    }
+                if isinstance(exit_code, int) and exit_code != 0:
+                    self._log_windows_failure("command_exit", exit_code=exit_code, thread_id=thread_id)
+        error_container = params.get("turn") if method == "turn/completed" else params if method == "error" else None
+        error = error_container.get("error") if isinstance(error_container, dict) else None
+        spawn_error = windows_shell_spawn_error(error.get("message")) if isinstance(error, dict) else None
+        if spawn_error is not None:
+            self._log_windows_failure("process_spawn", error_code=spawn_error, thread_id=thread_id)
+            redacted = {
+                **error_container,
+                "error": {"message": windows_shell_spawn_message(spawn_error), "_windows_shell_spawn_error": spawn_error},
+            }
+            return {**params, "turn": redacted} if method == "turn/completed" else redacted
+        return params
 
 
 client = AppServerClient()

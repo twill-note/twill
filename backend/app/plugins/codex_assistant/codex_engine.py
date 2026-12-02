@@ -21,7 +21,7 @@ from ...ai_app_tools import (
     list_todos_tool,
     update_calendar_event_tool,
 )
-from .app_server import client as app_server, AppServerError
+from .app_server import AppServerError, client as app_server, windows_shell_spawn_error, windows_shell_spawn_message
 from .codex_cli import resolve_codex_installation
 
 from .cli import command_for_binary, codex_process_options, stop_codex_process
@@ -206,21 +206,31 @@ def _error_event(error: object) -> dict:
     """Codex turn 오류를 프런트 공통 오류 스키마로 정규화한다."""
     data = error if isinstance(error, dict) else {}
     message = str(data.get("message") or "Codex 요청을 완료하지 못했습니다.")
-    if "CreateProcessAsUserW failed" in message:
-        return {"type": "error", "code": "shell_spawn_failed", "stage": "shell_spawn",
-                "message": "Windows에서 명령 실행 전 셸 생성에 실패했습니다. "
-                "Twill을 완전히 종료 후 다시 실행하고 진단 로그의 선택 셸 경로·버전을 확인하세요. " + message}
+    if (spawn_error := data.get("_windows_shell_spawn_error")) is not None:
+        return _shell_spawn_event(spawn_error)
+    if isinstance(spawn_error := windows_shell_spawn_error(message), int):
+        return _shell_spawn_event(spawn_error)
     code = data.get("codexErrorInfo")
     if code == "usageLimitExceeded":
         return {"type": "error", "code": "usage_limit_exceeded", "message": message}
     return {"type": "error", "message": message}
 
 
+def _shell_spawn_event(code: int | str) -> dict:
+    return {
+        "type": "error",
+        "code": "shell_spawn_failed",
+        "stage": "process_spawn" if code == "EPERM" else "shell_spawn",
+        "windows_error": code,
+        "message": windows_shell_spawn_message(code),
+    }
+
+
 def _usage_limit_error(message: str) -> bool:
     return bool(re.search(r"usage.?limit|rate.?limit|사용량.{0,8}한도", message, re.IGNORECASE))
 
 
-def _classify(method: str, params: dict) -> dict | None:
+def _classify(method: str, params: dict, *, windows: bool = False) -> dict | None:
     if method == "turn/started":
         return {"type": "turn_start"}
     if method == "turn/completed":
@@ -300,12 +310,30 @@ def _classify(method: str, params: dict) -> dict | None:
         if it in ("command_execution", "commandExecution"):
             cmd = _summarize_command(str(item.get("command") or ""))
             exit_code = item.get("exitCode") if "exitCode" in item else item.get("exit_code")
+            success = exit_code in (None, 0, "0")
+            text = f"완료: {cmd}"
+            if windows:
+                spawn_error = params.get("_windows_shell_spawn_error")
+                success = success and item.get("status") not in {"failed", "declined"}
+                if spawn_error is not None:
+                    return {
+                        "type": "status",
+                        "kind": "tool_done",
+                        "text": windows_shell_spawn_message(spawn_error),
+                        "itemId": item_id,
+                        "tool_type": "command",
+                        "stage": "shell_spawn",
+                        "windows_error": spawn_error,
+                        "success": False,
+                    }
+                if not success:
+                    text = f"명령이 종료 코드 {exit_code}로 실패했습니다. 명령 출력을 확인하세요." if exit_code is not None else "명령을 완료하지 못했습니다."
             return {"type": "status", "kind": "tool_done",
-                    "text": f"완료: {cmd}",
+                    "text": text,
                     "itemId": item_id,
                     "tool_type": "command",
                     "exit_code": exit_code,
-                    "success": exit_code in (None, 0, "0")}
+                    "success": success}
         if it in ("file_change", "fileChange"):
             # 파일 쓰기가 디스크에 반영된 시점 — orchestrator 가 워크스페이스 상대 경로로 변환해 릴레이.
             path = _first_change_path(item)
@@ -502,7 +530,7 @@ class CodexEngine:
                     return
                 self._active_turn_ids.pop(thread_id, None)
                 turn_done_event.set()
-            ui = _classify(method, params)
+            ui = _classify(method, params, windows=app_server.uses_windows_shell)
             if ui is not None:
                 events.put_nowait(ui)
 
@@ -546,6 +574,9 @@ class CodexEngine:
             await app_server.request("turn/start", turn_params, timeout=30)
         except AppServerError as e:
             unsub()
+            if e.shell_spawn_error is not None:
+                yield _shell_spawn_event(e.shell_spawn_error)
+                return
             message = str(e)
             yield {
                 "type": "error",

@@ -511,7 +511,9 @@ const ToolActivityBlock = memo(function ToolActivityBlock({ message }: { message
             <span>!</span>
           )}
         </span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[#37352f]">{message.content}</span>
+        <span className={`min-w-0 flex-1 font-mono text-[11px] text-[#37352f] ${state === 'error' ? 'whitespace-normal break-words' : 'truncate'}`}>
+          {message.content}
+        </span>
         <span className="shrink-0 text-[10px] opacity-70">{stateLabel}</span>
         {canOpen && !running && <span className="shrink-0 text-[10px] opacity-60">{open ? '▴' : '▾'}</span>}
       </button>

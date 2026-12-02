@@ -129,13 +129,26 @@ jobs:
       - name: Build macOS installer
         if: runner.os == 'macOS'
         run: /bin/bash mac/build-installer.sh
+      - name: Install the Windows package for verification
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        run: |
+          $installers = @(Get-ChildItem frontend/release -Filter 'Twill-Setup-*.exe')
+          if ($installers.Count -ne 1) { throw 'Expected exactly one Twill installer.' }
+          $directory = Join-Path $env:RUNNER_TEMP 'Twill installed'
+          $installer = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /currentuser /D=$directory" -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "Twill installer exited with code $($installer.ExitCode)." }
+          $twill = Get-Item -LiteralPath (Join-Path $directory 'Twill.exe')
+          Write-Host "Installed $($installers[0].Name), Twill $($twill.VersionInfo.ProductVersion), at $directory."
+          "TWILL_QA_INSTALL_DIRECTORY=$directory" >> $env:GITHUB_ENV
       - name: Select packaged executable
         shell: python {0}
         run: |
           import os
           from pathlib import Path
-          pattern = 'win-unpacked/Twill.exe' if os.name == 'nt' else 'mac*/Twill.app/Contents/MacOS/Twill'
-          binaries = list(Path('frontend/release').glob(pattern))
+          root = Path(os.environ['TWILL_QA_INSTALL_DIRECTORY']) if os.name == 'nt' else Path('frontend/release')
+          pattern = 'Twill.exe' if os.name == 'nt' else 'mac*/Twill.app/Contents/MacOS/Twill'
+          binaries = list(root.glob(pattern))
           if len(binaries) != 1:
               raise RuntimeError(f'Expected one packaged executable, found {binaries}')
           with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
@@ -144,18 +157,25 @@ jobs:
         working-directory: frontend
         timeout-minutes: 3
         run: npm run test:desktop-shutdown
-      - name: Verify network fix in packaged backend
+      - name: Verify Codex source in packaged backend
         shell: python {0}
         run: |
           import os
           import subprocess
           from pathlib import Path
-          pattern = 'win-unpacked/resources/backend/twill-backend/twill-backend.exe' if os.name == 'nt' else 'mac*/Twill.app/Contents/Resources/backend/twill-backend/twill-backend'
-          binaries = list(Path('frontend/release').glob(pattern))
+          root = Path(os.environ['TWILL_QA_INSTALL_DIRECTORY']) if os.name == 'nt' else Path('frontend/release')
+          pattern = 'resources/backend/twill-backend/twill-backend.exe' if os.name == 'nt' else 'mac*/Twill.app/Contents/Resources/backend/twill-backend/twill-backend'
+          binaries = list(root.glob(pattern))
           if len(binaries) != 1:
               raise RuntimeError(f'Expected one packaged backend, found {binaries}')
           python = Path('backend/.venv') / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
           subprocess.run([str(python), 'scripts/verify_packaged_backend.py', str(binaries[0])], check=True)
+      - name: Verify packaged Codex PowerShell sandbox on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        run: |
+          $codex = Join-Path $env:TWILL_QA_INSTALL_DIRECTORY 'resources/codex-runtime/bin/codex.exe'
+          & .\backend\.venv\Scripts\python.exe scripts/verify_windows_codex.py $codex --expected-shell pwsh.exe
       - uses: actions/upload-artifact@v7
         with:
           name: Twill-${{ runner.os }}-${{ runner.arch }}

@@ -1,4 +1,4 @@
-"""Ensure the shipped backend contains the exact, network-enabled Codex adapter."""
+"""Ensure the shipped backend contains the exact Codex launch and engine code."""
 from __future__ import annotations
 
 import argparse
@@ -9,14 +9,16 @@ from PyInstaller.archive.readers import CArchiveReader
 
 
 def verify(executable: Path) -> None:
-    source = Path(__file__).resolve().parents[1] / "backend/app/plugins/codex_assistant/codex_engine.py"
+    source_dir = Path(__file__).resolve().parents[1] / "backend/app/plugins/codex_assistant"
     archive = CArchiveReader(str(executable))
     pyz_name = next(name for name, entry in archive.toc.items() if entry[-1] == "z")
-    code = archive.open_embedded_archive(pyz_name).extract("app.plugins.codex_assistant.codex_engine")
-    expected = compile(source.read_text(encoding="utf-8"), code.co_filename, "exec", optimize=0)
-    if code != expected:
-        raise RuntimeError("Packaged Codex adapter differs from the release source; rebuild the backend.")
-    tree = ast.parse(source.read_text(encoding="utf-8"))
+    pyz = archive.open_embedded_archive(pyz_name)
+    for module in ("cli", "app_server", "codex_engine"):
+        code = pyz.extract(f"app.plugins.codex_assistant.{module}")
+        source = (source_dir / f"{module}.py").read_text(encoding="utf-8")
+        if code is None or code != compile(source, code.co_filename, "exec", dont_inherit=True, optimize=0):
+            raise RuntimeError(f"Packaged Codex module {module} differs from the release source.")
+    tree = ast.parse((source_dir / "codex_engine.py").read_text(encoding="utf-8"))
     base = next(node.value for node in tree.body if isinstance(node, ast.Assign)
                 and any(isinstance(target, ast.Name) and target.id == "_BASE_CONFIG" for target in node.targets))
     if ast.literal_eval(base).get("sandbox_workspace_write.network_access") is not True:
@@ -28,7 +30,7 @@ def verify(executable: Path) -> None:
         for key, value in zip(node.keys, node.values)
     ) for node in ast.walk(run_turn)):
         raise RuntimeError("Turn network permission is missing.")
-    print(f"Verified exact packaged Codex adapter and both network permissions: {executable}")
+    print(f"Verified packaged Codex launch, app-server, engine, and both network permissions: {executable}")
 
 
 if __name__ == "__main__":
